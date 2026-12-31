@@ -112,7 +112,9 @@ import static io.netty.handler.ssl.ocsp.OcspServerCertificateValidator.createDef
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -127,6 +129,23 @@ class OcspServerCertificateValidatorTest {
     private static final long OCSP_RESPONDER_DELAY_MILLIS = 500;
     // Same as the default of OcspServerCertificateValidator.
     private static final long DEFAULT_QUERY_TIMEOUT_MILLIS = 10000;
+
+    /**
+     * Well within the 15 minutes of clock skew that the validator tolerates by default.
+     */
+    private static final long FRESH_THIS_UPDATE_AGE_MILLIS = TimeUnit.MINUTES.toMillis(1);
+
+    /**
+     * Far outside the 15 minutes of clock skew that the validator tolerates by default.
+     */
+    private static final long STALE_THIS_UPDATE_AGE_MILLIS = TimeUnit.HOURS.toMillis(2);
+
+    /**
+     * A response age that is unremarkable for a real CA, but far outside the clock skew tolerance.
+     */
+    private static final long OLD_THIS_UPDATE_AGE_MILLIS = TimeUnit.DAYS.toMillis(7);
+
+    private static final long NEXT_UPDATE_AHEAD_MILLIS = TimeUnit.HOURS.toMillis(1);
 
     @Test
     @Disabled("Depends on the live www.digicert.com / ocsp.digicert.com hosts, which intermittently refuse " +
@@ -735,6 +754,16 @@ class OcspServerCertificateValidatorTest {
          * Build an OCSP response for the server certificate, signed by the issuer.
          */
         byte[] ocspResponse(boolean revoked) throws Exception {
+            long now = System.currentTimeMillis();
+            return ocspResponse(revoked, new Date(now - TimeUnit.MINUTES.toMillis(1)),
+                    new Date(now + TimeUnit.HOURS.toMillis(1)));
+        }
+
+        /**
+         * Build an OCSP response for the server certificate, signed by the issuer, with the given
+         * {@code thisUpdate} and {@code nextUpdate}. A {@code null} {@code nextUpdate} omits the OPTIONAL field.
+         */
+        byte[] ocspResponse(boolean revoked, Date thisUpdate, Date nextUpdate) throws Exception {
             JcaX509CertificateHolder issuerHolder = new JcaX509CertificateHolder(issuerCert);
             CertificateID certificateId = new CertificateID(
                     new JcaDigestCalculatorProviderBuilder().build().get(CertificateID.HASH_SHA1),
@@ -745,8 +774,7 @@ class OcspServerCertificateValidatorTest {
                     new RevokedStatus(new Date(now - TimeUnit.DAYS.toMillis(1)), CRLReason.keyCompromise) :
                     CertificateStatus.GOOD;
             BasicOCSPRespBuilder builder = new BasicOCSPRespBuilder(new RespID(issuerHolder.getSubject()));
-            builder.addResponse(certificateId, status, new Date(now - TimeUnit.MINUTES.toMillis(1)),
-                    new Date(now + TimeUnit.HOURS.toMillis(1)), (Extensions) null);
+            builder.addResponse(certificateId, status, thisUpdate, nextUpdate, (Extensions) null);
             ContentSigner signer = new JcaContentSignerBuilder("SHA256withRSA").build(issuerKeyPair.getPrivate());
             BasicOCSPResp basicResponse = builder.build(signer, new X509CertificateHolder[] { issuerHolder },
                     new Date(now));
@@ -817,5 +845,396 @@ class OcspServerCertificateValidatorTest {
             }
             super.read(ctx);
         }
+    }
+
+    /**
+     * A revoked certificate is revoked regardless of its nextUpdate field.
+     */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void revokedCertificateIsReportedWhenResponseHasNextUpdate() throws Exception {
+        ResponseSpec responseSpec = new ResponseSpec(
+                true /*revoked*/, FRESH_THIS_UPDATE_AGE_MILLIS, NEXT_UPDATE_AHEAD_MILLIS);
+        validateCertificate(responseSpec, new OutcomeAssertions() {
+            @Override
+            public void accept(ValidationOutcome outcome) {
+                assertEquals(1, outcome.ocspRequests, "OCSP responder must be queried");
+                assertTrue(outcome.verdictReceived, "Must deliver verdict to the application");
+                assertEquals(OcspResponse.Status.REVOKED, outcome.status);
+                assertTrue(outcome.channelClosedFuture.awaitUninterruptibly(10, TimeUnit.SECONDS),
+                        "Channel must be closed for a REVOKED certificate");
+                assertInstanceOf(OCSPException.class, outcome.failure);
+            }
+        });
+    }
+
+    /**
+     * The nextUpdate field is OPTIONAL (RFC 6960 section 4.2.1).
+     * When it is omitted the validator must still tell the application what happened, either by firing an
+     * {@link OcspValidationEvent} or by firing an exception.
+     */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void revokedCertificateIsReportedWhenResponseHasNoNextUpdate() throws Exception {
+        validateCertificate(new ResponseSpec(true, FRESH_THIS_UPDATE_AGE_MILLIS, null), new OutcomeAssertions() {
+            @Override
+            public void accept(ValidationOutcome outcome) {
+                assertEquals(1, outcome.ocspRequests, "OCSP responder must be queried");
+                assertTrue(outcome.verdictReceived,
+                        "OCSP validation result was silently dropped: neither an OcspValidationEvent nor an " +
+                                "exception was delivered for an OCSP response without 'nextUpdate'");
+                // Whatever the verdict is, the revoked certificate must never be reported as valid.
+                assertNotEquals(OcspResponse.Status.VALID, outcome.status);
+            }
+        });
+    }
+
+    /**
+     * RFC 6960 section 4.2.2.1: an absent {@code nextUpdate} means newer information is available all the time,
+     * so such a response is current rather than unusable.
+     */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void recentResponseWithoutNextUpdateIsAccepted() throws Exception {
+        validateCertificate(new ResponseSpec(false, FRESH_THIS_UPDATE_AGE_MILLIS, null), new OutcomeAssertions() {
+            @Override
+            public void accept(ValidationOutcome outcome) {
+                assertEquals(1, outcome.ocspRequests, "OCSP responder must be queried");
+                assertTrue(outcome.verdictReceived, "Must deliver verdict to the application");
+                assertEquals(OcspResponse.Status.VALID, outcome.status);
+                assertNull(outcome.failure);
+            }
+        });
+    }
+
+    /**
+     * RFC 6960 section 3.2 (5): {@code thisUpdate} must be "sufficiently recent". With {@code nextUpdate} absent
+     * it is the only bound on the age of the response, and so the only thing preventing replay of an old but
+     * genuinely signed response.
+     */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void staleResponseWithoutNextUpdateIsRejected() throws Exception {
+        validateCertificate(new ResponseSpec(false, STALE_THIS_UPDATE_AGE_MILLIS, null), new OutcomeAssertions() {
+            @Override
+            public void accept(ValidationOutcome outcome) {
+                assertEquals(1, outcome.ocspRequests, "OCSP responder must be queried");
+                assertNotEquals(OcspResponse.Status.VALID, outcome.status,
+                        "Must not accept an out-of-date OCSP response without 'nextUpdate' as valid");
+                assertNotNull(outcome.failure, "No exception was delivered for an out-of-date OCSP response");
+                assertTrue(outcome.channelClosedFuture.awaitUninterruptibly(10, TimeUnit.SECONDS),
+                        "Channel was not closed for an out-of-date OCSP response");
+            }
+        });
+    }
+
+    /**
+     * A present {@code nextUpdate} extends the validity interval past {@code thisUpdate}, which is what keeps the
+     * age bound from rejecting the long-lived responses that real CAs serve.
+     */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void oldResponseWithValidNextUpdateIsAccepted() throws Exception {
+        ResponseSpec responseSpec = new ResponseSpec(
+                false, OLD_THIS_UPDATE_AGE_MILLIS, NEXT_UPDATE_AHEAD_MILLIS);
+        validateCertificate(responseSpec, new OutcomeAssertions() {
+            @Override
+            public void accept(ValidationOutcome outcome) {
+                assertEquals(1, outcome.ocspRequests, "OCSP responder must be queried");
+                assertTrue(outcome.verdictReceived, "Must deliver verdict to the application");
+                assertEquals(OcspResponse.Status.VALID, outcome.status,
+                        "A response that is still within its nextUpdate window was not accepted");
+                assertNull(outcome.failure);
+            }
+        });
+    }
+
+    /**
+     * An expired response, whose {@code nextUpdate} already passed, must be rejected. Otherwise an old but genuinely
+     * signed {@code GOOD} response can be replayed for a certificate that has been revoked since.
+     */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void expiredResponseIsRejected() throws Exception {
+        ResponseSpec responseSpec = new ResponseSpec(
+                false, OLD_THIS_UPDATE_AGE_MILLIS, -STALE_THIS_UPDATE_AGE_MILLIS);
+        validateCertificate(responseSpec, new OutcomeAssertions() {
+            @Override
+            public void accept(ValidationOutcome outcome) {
+                assertEquals(1, outcome.ocspRequests, "OCSP responder must be queried");
+                assertTrue(outcome.channelClosedFuture.awaitUninterruptibly(10, TimeUnit.SECONDS),
+                        "Channel was not closed for an expired OCSP response");
+                assertNotEquals(OcspResponse.Status.VALID, outcome.status,
+                        "Must not accept an expired OCSP response as valid");
+                assertInstanceOf(IllegalStateException.class, outcome.failure,
+                        "No out-of-date exception was delivered for an expired OCSP response");
+            }
+        });
+    }
+
+    /**
+     * Same as {@link #expiredResponseIsRejected()} but the application decides what to do with the verdict, so the
+     * channel stays open. The application must be told that the response is out-of-date and must never be handed a
+     * {@code VALID} verdict for the replayed response.
+     */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void expiredResponseIsNotReportedAsValidWhenNotClosing() throws Exception {
+        ResponseSpec responseSpec = new ResponseSpec(
+                false, OLD_THIS_UPDATE_AGE_MILLIS, -STALE_THIS_UPDATE_AGE_MILLIS);
+        validateCertificate(responseSpec, false, new OutcomeAssertions() {
+            @Override
+            public void accept(ValidationOutcome outcome) {
+                assertEquals(1, outcome.ocspRequests, "OCSP responder must be queried");
+                assertTrue(outcome.verdictReceived, "Must deliver verdict to the application");
+                assertInstanceOf(IllegalStateException.class, outcome.failure,
+                        "No out-of-date exception was delivered for an expired OCSP response");
+                assertNotEquals(OcspResponse.Status.VALID, outcome.status,
+                        "An expired OCSP response was reported as valid");
+            }
+        });
+    }
+
+    /**
+     * A response whose {@code thisUpdate} lies further in the future than the tolerated clock skew is not valid
+     * yet, and must be rejected.
+     */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void responseFromTheFutureIsRejected() throws Exception {
+        ResponseSpec responseSpec = new ResponseSpec(
+                false, -STALE_THIS_UPDATE_AGE_MILLIS, 2 * STALE_THIS_UPDATE_AGE_MILLIS);
+        validateCertificate(responseSpec, new OutcomeAssertions() {
+            @Override
+            public void accept(ValidationOutcome outcome) {
+                assertEquals(1, outcome.ocspRequests, "OCSP responder must be queried");
+                assertTrue(outcome.channelClosedFuture.awaitUninterruptibly(10, TimeUnit.SECONDS),
+                        "Channel was not closed for an OCSP response that is not valid yet");
+                assertNotEquals(OcspResponse.Status.VALID, outcome.status,
+                        "Must not accept an OCSP response that is not valid yet");
+                assertInstanceOf(IllegalStateException.class, outcome.failure,
+                        "No out-of-date exception was delivered for an OCSP response that is not valid yet");
+            }
+        });
+    }
+
+    /**
+     * A response whose {@code thisUpdate} lies slightly in the future, within the tolerated clock skew, must be
+     * accepted.
+     */
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void responseWithinClockSkewIsAccepted() throws Exception {
+        ResponseSpec responseSpec = new ResponseSpec(
+                false, -TimeUnit.MINUTES.toMillis(5), NEXT_UPDATE_AHEAD_MILLIS);
+        validateCertificate(responseSpec, new OutcomeAssertions() {
+            @Override
+            public void accept(ValidationOutcome outcome) {
+                assertEquals(1, outcome.ocspRequests, "OCSP responder must be queried");
+                assertTrue(outcome.verdictReceived, "Must deliver verdict to the application");
+                assertEquals(OcspResponse.Status.VALID, outcome.status,
+                        "A response within the tolerated clock skew was not accepted");
+                assertNull(outcome.failure);
+            }
+        });
+    }
+
+    /**
+     * Performs a TLS handshake against a local server whose certificate status is served by a local OCSP
+     * responder, using {@link OcspServerCertificateValidator} with {@code closeAndThrowIfNotValid} enabled,
+     * and collects what the application was told.
+     *
+     * @param spec describes the OCSP response the responder will serve
+     * @param assertions the assertions to verify on the {@link ValidationOutcome}
+     */
+    private static void validateCertificate(ResponseSpec spec, OutcomeAssertions assertions) throws Exception {
+        validateCertificate(spec, true, assertions);
+    }
+
+    /**
+     * Performs a TLS handshake against a local server whose certificate status is served by a local OCSP
+     * responder, using {@link OcspServerCertificateValidator}, and collects what the application was told.
+     *
+     * @param spec describes the OCSP response the responder will serve
+     * @param closeAndThrowIfNotValid passed on to the {@link OcspServerCertificateValidator}
+     * @param assertions the assertions to verify on the {@link ValidationOutcome}
+     */
+    private static void validateCertificate(ResponseSpec spec, final boolean closeAndThrowIfNotValid,
+                                            OutcomeAssertions assertions) throws Exception {
+        EventLoopGroup group = new NioEventLoopGroup(2);
+        EventLoopGroup ocspGroup = new NioEventLoopGroup(1);
+        final IoTransport ioTransport = IoTransport.create(ocspGroup.next(),
+                new ReflectiveChannelFactory<SocketChannel>(NioSocketChannel.class),
+                new ReflectiveChannelFactory<DatagramChannel>(NioDatagramChannel.class));
+        final DnsNameResolver dnsNameResolver = createDefaultResolver(ioTransport);
+        Channel ocspResponder = null;
+        Channel tlsServer = null;
+        Channel client = null;
+        try {
+            final AtomicReference<byte[]> ocspResponseBytes = new AtomicReference<byte[]>();
+            final AtomicInteger ocspRequests = new AtomicInteger();
+
+            // Local OCSP responder. It always answers with the response bytes prepared below.
+            ocspResponder = new ServerBootstrap()
+                    .group(group)
+                    .channel(NioServerSocketChannel.class)
+                    .childHandler(new ChannelInitializer<SocketChannel>() {
+                        @Override
+                        protected void initChannel(SocketChannel ch) {
+                            ChannelPipeline pipeline = ch.pipeline();
+                            pipeline.addLast(new HttpServerCodec());
+                            pipeline.addLast(new HttpObjectAggregator(64 * 1024));
+                            pipeline.addLast(new SimpleChannelInboundHandler<FullHttpRequest>() {
+                                @Override
+                                protected void channelRead0(ChannelHandlerContext ctx, FullHttpRequest msg) {
+                                    ocspRequests.incrementAndGet();
+                                    FullHttpResponse response = new DefaultFullHttpResponse(HttpVersion.HTTP_1_1,
+                                            HttpResponseStatus.OK,
+                                            Unpooled.wrappedBuffer(ocspResponseBytes.get()));
+                                    response.headers()
+                                            .set(HttpHeaderNames.CONTENT_TYPE, "application/ocsp-response")
+                                            .set(HttpHeaderNames.CONTENT_LENGTH,
+                                                    response.content().readableBytes());
+                                    ctx.writeAndFlush(response).addListener(ChannelFutureListener.CLOSE);
+                                }
+                            });
+                        }
+                    })
+                    .bind(NetUtil.LOCALHOST4, 0)
+                    .sync()
+                    .channel();
+            int ocspPort = ((InetSocketAddress) ocspResponder.localAddress()).getPort();
+
+            // The server certificate points at our local OCSP responder using the AIA extension.
+            TestPki pki = new TestPki("http://" + NetUtil.LOCALHOST4.getHostAddress() + ':' + ocspPort + '/');
+            ocspResponseBytes.set(ocspResponse(pki, spec));
+
+            final SslContext serverSslContext = SslContextBuilder
+                    .forServer(pki.serverKeyPair.getPrivate(), pki.serverCert, pki.issuerCert)
+                    .sslProvider(SslProvider.JDK)
+                    .build();
+            tlsServer = new ServerBootstrap()
+                    .group(group)
+                    .channel(NioServerSocketChannel.class)
+                    .childHandler(new ChannelInitializer<SocketChannel>() {
+                        @Override
+                        protected void initChannel(SocketChannel ch) {
+                            ch.pipeline().addLast(serverSslContext.newHandler(ch.alloc()));
+                        }
+                    })
+                    .bind(NetUtil.LOCALHOST4, 0)
+                    .sync()
+                    .channel();
+            final int tlsPort = ((InetSocketAddress) tlsServer.localAddress()).getPort();
+
+            final SslContext clientSslContext = SslContextBuilder.forClient()
+                    .trustManager(InsecureTrustManagerFactory.INSTANCE)
+                    .sslProvider(SslProvider.JDK)
+                    .build();
+
+            final ValidationOutcome outcome = new ValidationOutcome();
+            final CountDownLatch verdictLatch = new CountDownLatch(1);
+            client = new Bootstrap()
+                    .group(group)
+                    .channel(NioSocketChannel.class)
+                    .option(ChannelOption.TCP_NODELAY, true)
+                    .handler(new ChannelInitializer<SocketChannel>() {
+                        @Override
+                        protected void initChannel(SocketChannel ch) {
+                            ChannelPipeline pipeline = ch.pipeline();
+                            pipeline.addLast(clientSslContext.newHandler(ch.alloc(), "localhost", tlsPort));
+                            pipeline.addLast(new OcspServerCertificateValidator(
+                                    closeAndThrowIfNotValid, false, ioTransport, dnsNameResolver));
+                            pipeline.addLast(new ChannelInboundHandlerAdapter() {
+                                @Override
+                                public void userEventTriggered(ChannelHandlerContext ctx, Object evt) {
+                                    if (evt instanceof OcspValidationEvent) {
+                                        outcome.status = ((OcspValidationEvent) evt).response().status();
+                                        verdictLatch.countDown();
+                                    }
+                                    ctx.fireUserEventTriggered(evt);
+                                }
+
+                                @Override
+                                public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
+                                    if (outcome.failure == null) {
+                                        outcome.failure = cause;
+                                    }
+                                    verdictLatch.countDown();
+                                }
+                            });
+                        }
+                    })
+                    .connect(NetUtil.LOCALHOST4, tlsPort)
+                    .sync()
+                    .channel();
+
+            outcome.verdictReceived = verdictLatch.await(20, TimeUnit.SECONDS);
+            outcome.channelClosedFuture = client.closeFuture();
+            outcome.ocspRequests = ocspRequests.get();
+            assertions.accept(outcome);
+        } finally {
+            if (client != null) {
+                client.close().syncUninterruptibly();
+            }
+            if (tlsServer != null) {
+                tlsServer.close().syncUninterruptibly();
+            }
+            if (ocspResponder != null) {
+                ocspResponder.close().syncUninterruptibly();
+            }
+            dnsNameResolver.close();
+            group.shutdownGracefully(0, 1, TimeUnit.SECONDS).syncUninterruptibly();
+            ocspGroup.shutdownGracefully(0, 1, TimeUnit.SECONDS).syncUninterruptibly();
+        }
+    }
+
+    /**
+     * Build a signed OCSP response for the server certificate of the given {@link TestPki}, as described by the
+     * given {@link ResponseSpec}.
+     */
+    private static byte[] ocspResponse(TestPki pki, ResponseSpec spec) throws Exception {
+        long now = System.currentTimeMillis();
+        Date thisUpdate = new Date(now - spec.thisUpdateAgeMillis);
+        Date nextUpdate = spec.nextUpdateOffsetMillis == null ? null :
+                new Date(now + spec.nextUpdateOffsetMillis);
+        return pki.ocspResponse(spec.revoked, thisUpdate, nextUpdate);
+    }
+
+    /**
+     * Describes the OCSP response the test responder should serve.
+     */
+    private static final class ResponseSpec {
+        private final boolean revoked;
+        private final long thisUpdateAgeMillis;
+        private final Long nextUpdateOffsetMillis;
+
+        /**
+         * @param revoked                if {@code true} the certificate is reported as {@code REVOKED},
+         *                               otherwise as {@code GOOD}
+         * @param thisUpdateAgeMillis    how long ago {@code thisUpdate} is; a negative value puts it in the future
+         * @param nextUpdateOffsetMillis how far ahead of now {@code nextUpdate} is; a negative value puts it in
+         *                               the past, and {@code null} omits the OPTIONAL field entirely
+         */
+        ResponseSpec(boolean revoked, long thisUpdateAgeMillis, Long nextUpdateOffsetMillis) {
+            this.revoked = revoked;
+            this.thisUpdateAgeMillis = thisUpdateAgeMillis;
+            this.nextUpdateOffsetMillis = nextUpdateOffsetMillis;
+        }
+    }
+
+    private static final class ValidationOutcome {
+        volatile OcspResponse.Status status;
+        volatile Throwable failure;
+        volatile boolean verdictReceived;
+        volatile ChannelFuture channelClosedFuture;
+        volatile int ocspRequests;
+    }
+
+    /**
+     * The assertions to verify on a {@link ValidationOutcome}, while the connection is still in place.
+     */
+    private interface OutcomeAssertions {
+        void accept(ValidationOutcome outcome);
     }
 }

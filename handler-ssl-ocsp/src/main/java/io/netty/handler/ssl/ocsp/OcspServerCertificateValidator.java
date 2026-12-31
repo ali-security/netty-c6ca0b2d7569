@@ -27,6 +27,7 @@ import io.netty.util.ReferenceCountUtil;
 import io.netty.util.concurrent.Future;
 import io.netty.util.concurrent.GenericFutureListener;
 import io.netty.util.concurrent.Promise;
+import io.netty.util.internal.SystemPropertyUtil;
 import org.bouncycastle.cert.ocsp.BasicOCSPResp;
 import org.bouncycastle.cert.ocsp.OCSPException;
 import org.bouncycastle.cert.ocsp.RevokedStatus;
@@ -59,6 +60,23 @@ public class OcspServerCertificateValidator extends ChannelInboundHandlerAdapter
      * handshake timeout of the {@link SslHandler}.
      */
     private static final long DEFAULT_QUERY_TIMEOUT_MILLIS = 10000;
+
+    /**
+     * Tolerate some clock skew in the OCSP validity time. Default to 15 minutes, which is the same as the JDK.
+     */
+    private static final long CLOCK_SKEW_TOLERANCE_MILLIS = getClockSkewTolerance();
+
+    private static long getClockSkewTolerance() {
+        long defaultToleranceSeconds = TimeUnit.MINUTES.toSeconds(15);
+        long maxToleranceSeconds = TimeUnit.DAYS.toSeconds(2);
+        long configuredToleranceSeconds = SystemPropertyUtil.getLong("io.netty.handler.ssl.ocsp.clockSkew",
+            SystemPropertyUtil.getLong("com.sun.security.ocsp.clockSkew", defaultToleranceSeconds));
+        if (configuredToleranceSeconds < 0 || configuredToleranceSeconds > maxToleranceSeconds) {
+            // Ignore negative and extremely large values.
+            configuredToleranceSeconds = defaultToleranceSeconds;
+        }
+        return TimeUnit.SECONDS.toMillis(configuredToleranceSeconds);
+    }
 
     private final boolean closeAndThrowIfNotValid;
     private final boolean validateNonce;
@@ -284,10 +302,18 @@ public class OcspServerCertificateValidator extends ChannelInboundHandlerAdapter
                             if (future.isSuccess()) {
                                 SingleResp response = future.getNow().getResponses()[0];
 
-                                Date current = new Date();
-                                if (!(current.after(response.getThisUpdate()) &&
-                                        current.before(response.getNextUpdate()))) {
+                                Date thisUpdate = response.getThisUpdate();
+                                Date nextUpdate = response.getNextUpdate();
+                                long now = System.currentTimeMillis();
+                                Date nowLower = new Date(now - CLOCK_SKEW_TOLERANCE_MILLIS);
+                                Date nowUpper = new Date(now + CLOCK_SKEW_TOLERANCE_MILLIS);
+                                if (thisUpdate == null || nowUpper.before(thisUpdate) ||
+                                        nowLower.after(nextUpdate == null ? thisUpdate : nextUpdate)) {
                                     ctx.fireExceptionCaught(new IllegalStateException("OCSP Response is out-of-date"));
+                                    if (closeAndThrowIfNotValid) {
+                                        ctx.close();
+                                    }
+                                    return;
                                 }
 
                                 if (response.getCertStatus() == null) {
@@ -300,7 +326,7 @@ public class OcspServerCertificateValidator extends ChannelInboundHandlerAdapter
                                 }
 
                                 ctx.fireUserEventTriggered(new OcspValidationEvent(
-                                        new OcspResponse(status, response.getThisUpdate(), response.getNextUpdate())));
+                                        new OcspResponse(status, thisUpdate, nextUpdate)));
 
                                 // If Certificate is not VALID and 'closeAndThrowIfNotValid' is set
                                 // to 'true' then close the channel and throw an exception.
@@ -315,6 +341,11 @@ public class OcspServerCertificateValidator extends ChannelInboundHandlerAdapter
                                 if (closeAndThrowIfNotValid) {
                                     ctx.close();
                                 }
+                            }
+                        } catch (Throwable th) {
+                            ctx.fireExceptionCaught(th);
+                            if (closeAndThrowIfNotValid) {
+                                ctx.close();
                             }
                         } finally {
                             ocspQueryInProgress = false;
