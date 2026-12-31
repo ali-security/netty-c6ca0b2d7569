@@ -53,6 +53,7 @@ import org.bouncycastle.cert.ocsp.OCSPException;
 import org.bouncycastle.cert.ocsp.OCSPReqBuilder;
 import org.bouncycastle.cert.ocsp.OCSPResp;
 import org.bouncycastle.operator.ContentVerifierProvider;
+import org.bouncycastle.operator.DigestCalculatorProvider;
 import org.bouncycastle.operator.OperatorCreationException;
 import org.bouncycastle.operator.jcajce.JcaContentVerifierProviderBuilder;
 import org.bouncycastle.operator.jcajce.JcaDigestCalculatorProviderBuilder;
@@ -61,6 +62,7 @@ import java.net.InetAddress;
 import java.net.URL;
 import java.security.SecureRandom;
 import java.security.cert.CertificateEncodingException;
+import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -108,8 +110,11 @@ final class OcspClient {
                     return;
                 }
                 try {
-                    CertificateID certificateID = new CertificateID(new JcaDigestCalculatorProviderBuilder()
-                            .build().get(HASH_SHA1), new JcaX509CertificateHolder(issuer),
+                    final DigestCalculatorProvider digestCalculatorProvider = new JcaDigestCalculatorProviderBuilder()
+                            .build();
+
+                    CertificateID certificateID = new CertificateID(digestCalculatorProvider.get(HASH_SHA1),
+                            new JcaX509CertificateHolder(issuer),
                             x509Certificate.getSerialNumber());
 
                     // Initialize OCSP Request Builder and add CertificateID into it.
@@ -170,8 +175,22 @@ final class OcspClient {
                                 // If Future was successful then we have received OCSP response
                                 // We will now validate it.
                                 if (future.isSuccess()) {
-                                    BasicOCSPResp resp = (BasicOCSPResp) future.get().getResponseObject();
-                                    validateResponse(responsePromise, resp, derNonce, issuer, validateResponseNonce);
+                                    final Object responseObject;
+                                    try {
+                                        responseObject = future.getNow().getResponseObject();
+                                    } catch (OCSPException e) {
+                                        responsePromise.tryFailure(e);
+                                        return;
+                                    }
+                                    if (responseObject instanceof BasicOCSPResp) {
+                                        validateResponse(x509Certificate, digestCalculatorProvider, responsePromise,
+                                                (BasicOCSPResp) responseObject, derNonce, issuer,
+                                                validateResponseNonce);
+                                    } else {
+                                        responsePromise.tryFailure(new OCSPException(
+                                                "Unsupported OCSP response type: "
+                                                + (responseObject == null ? null : responseObject.getClass())));
+                                    }
                                 } else {
                                     responsePromise.tryFailure(future.cause());
                                 }
@@ -285,14 +304,29 @@ final class OcspClient {
         return responsePromise;
     }
 
-    private static void validateResponse(Promise<BasicOCSPResp> responsePromise, BasicOCSPResp basicResponse,
-                                         DEROctetString derNonce, X509Certificate issuer, boolean validateNonce) {
+    private static void validateResponse(
+            X509Certificate x509Certificate, DigestCalculatorProvider digestCalculatorProvider,
+            Promise<BasicOCSPResp> responsePromise, BasicOCSPResp basicResponse,
+            DEROctetString derNonce, X509Certificate issuer, boolean validateNonce) {
         try {
             // Validate number of responses. We only requested for 1 certificate
             // so number of responses must be 1. If not, we will throw an error.
             int responses = basicResponse.getResponses().length;
             if (responses != 1) {
-                throw new IllegalArgumentException("Expected number of responses was 1 but got: " + responses);
+                responsePromise.tryFailure(
+                        new IllegalArgumentException("Expected number of responses was 1 but got: " + responses));
+                return;
+            }
+
+            // The response must actually be about the certificate we asked for. Without this check an attacker
+            // can replay / substitute a valid OCSP response that was issued for a completely different
+            // certificate and so bypass revocation checking.
+            CertificateID respCertId = basicResponse.getResponses()[0].getCertID();
+            if (!respCertId.matchesIssuer(new JcaX509CertificateHolder(issuer), digestCalculatorProvider)
+                    || !respCertId.getSerialNumber().equals(x509Certificate.getSerialNumber())) {
+                responsePromise.tryFailure(
+                        new CertificateException("OCSP response CertID does not match queried certificate"));
+                return;
             }
 
             if (validateNonce) {

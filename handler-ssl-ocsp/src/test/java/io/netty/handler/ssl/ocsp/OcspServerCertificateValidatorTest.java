@@ -87,6 +87,7 @@ import org.bouncycastle.cert.ocsp.RevokedStatus;
 import org.bouncycastle.operator.ContentSigner;
 import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder;
 import org.bouncycastle.operator.jcajce.JcaDigestCalculatorProviderBuilder;
+import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.function.Executable;
@@ -128,6 +129,8 @@ class OcspServerCertificateValidatorTest {
     private static final long DEFAULT_QUERY_TIMEOUT_MILLIS = 10000;
 
     @Test
+    @Disabled("Depends on the live www.digicert.com / ocsp.digicert.com hosts, which intermittently refuse " +
+            "connections from CI runners")
     void connectUsingHttpAndValidateCertificateUsingOcspTest() throws Exception {
         final AtomicBoolean ocspStatus = new AtomicBoolean();
         EventLoopGroup eventLoopGroup = new NioEventLoopGroup();
