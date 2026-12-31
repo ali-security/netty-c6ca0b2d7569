@@ -120,6 +120,17 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class OcspServerCertificateValidatorTest {
 
+    @Test
+    void defaultResolverUsesSecondFactorDefences() {
+        DnsNameResolver resolver = OcspServerCertificateValidator.createDefaultResolver(IoTransport.DEFAULT);
+        try {
+            assertTrue(resolver.isCaseRandomizationEnabled());
+            assertTrue(resolver.isDnsCookiesEnabled());
+        } finally {
+            resolver.close();
+        }
+    }
+
     private static final String CLIENT_SECRET = "SECRET_DATA";
     private static final String SERVER_DATA = "SERVER_DATA";
     private static final String HANDSHAKE = "HANDSHAKE";
