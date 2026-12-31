@@ -18,6 +18,7 @@ package io.netty.handler.ssl.ocsp;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelInitializer;
@@ -35,6 +36,7 @@ import io.netty.util.concurrent.Future;
 import io.netty.util.concurrent.FutureListener;
 import io.netty.util.concurrent.GenericFutureListener;
 import io.netty.util.concurrent.Promise;
+import io.netty.util.internal.ObjectUtil;
 import io.netty.util.internal.SystemPropertyUtil;
 import io.netty.util.internal.logging.InternalLogger;
 import io.netty.util.internal.logging.InternalLoggerFactory;
@@ -60,6 +62,7 @@ import java.net.URL;
 import java.security.SecureRandom;
 import java.security.cert.CertificateEncodingException;
 import java.security.cert.X509Certificate;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static io.netty.handler.codec.http.HttpMethod.POST;
 import static io.netty.handler.codec.http.HttpVersion.HTTP_1_1;
@@ -89,16 +92,21 @@ final class OcspClient {
      * @param issuer                {@link X509Certificate} issuer of client certificate
      * @param validateResponseNonce Set to {@code true} to enable OCSP response validation
      * @param ioTransport           {@link IoTransport} to use
-     * @return {@link Promise} of {@link BasicOCSPResp}
+     * @param responsePromise       {@link Promise} of {@link BasicOCSPResp} which will be completed
+     *                              once the OCSP response was received and validated
      */
-    static Promise<BasicOCSPResp> query(final X509Certificate x509Certificate,
-                                        final X509Certificate issuer, final boolean validateResponseNonce,
-                                        final IoTransport ioTransport, final DnsNameResolver dnsNameResolver) {
+    static void query(final X509Certificate x509Certificate,
+                      final X509Certificate issuer, final boolean validateResponseNonce,
+                      final IoTransport ioTransport, final DnsNameResolver dnsNameResolver,
+                      final Promise<BasicOCSPResp> responsePromise) {
         final EventLoop eventLoop = ioTransport.eventLoop();
-        final Promise<BasicOCSPResp> responsePromise = eventLoop.newPromise();
         eventLoop.execute(new Runnable() {
             @Override
             public void run() {
+                if (responsePromise.isDone()) {
+                    // The caller gave up already (for example because it timed out), so there is nothing to do.
+                    return;
+                }
                 try {
                     CertificateID certificateID = new CertificateID(new JcaDigestCalculatorProviderBuilder()
                             .build().get(HASH_SHA1), new JcaX509CertificateHolder(issuer),
@@ -138,21 +146,37 @@ final class OcspClient {
                         }
                     }
 
-                    Promise<OCSPResp> ocspResponsePromise = query(eventLoop,
+                    final Promise<OCSPResp> ocspResponsePromise = query(eventLoop,
                             Unpooled.wrappedBuffer(builder.build().getEncoded()),
                             uri.getHost(), port, path, ioTransport, dnsNameResolver);
+
+                    // Once the outcome is known, no matter if it was decided by the response or by the caller giving
+                    // up, stop the remaining work: cancel the DNS resolution and close the connection to the
+                    // responder. Otherwise this would keep running (and may even send the request) after the fact.
+                    responsePromise.addListener(new GenericFutureListener<Future<BasicOCSPResp>>() {
+                        @Override
+                        public void operationComplete(Future<BasicOCSPResp> future) {
+                            ocspResponsePromise.cancel(false);
+                        }
+                    });
 
                     // Validate OCSP response
                     ocspResponsePromise.addListener(new GenericFutureListener<Future<OCSPResp>>() {
                         @Override
                         public void operationComplete(Future<OCSPResp> future) throws Exception {
-                            // If Future was successful then we have received OCSP response
-                            // We will now validate it.
-                            if (future.isSuccess()) {
-                                BasicOCSPResp resp = (BasicOCSPResp) future.get().getResponseObject();
-                                validateResponse(responsePromise, resp, derNonce, issuer, validateResponseNonce);
-                            } else {
-                                responsePromise.tryFailure(future.cause());
+                            // Whatever happens in here, responsePromise must be completed. A failure that is thrown
+                            // out of a listener is only logged, which would leave responsePromise pending forever.
+                            try {
+                                // If Future was successful then we have received OCSP response
+                                // We will now validate it.
+                                if (future.isSuccess()) {
+                                    BasicOCSPResp resp = (BasicOCSPResp) future.get().getResponseObject();
+                                    validateResponse(responsePromise, resp, derNonce, issuer, validateResponseNonce);
+                                } else {
+                                    responsePromise.tryFailure(future.cause());
+                                }
+                            } catch (Throwable cause) {
+                                responsePromise.tryFailure(cause);
                             }
                         }
                     });
@@ -162,7 +186,6 @@ final class OcspClient {
                 }
             }
         });
-        return responsePromise;
     }
 
     /**
@@ -180,6 +203,7 @@ final class OcspClient {
                                            final String host, final int port, final String path,
                                            final IoTransport ioTransport, final DnsNameResolver dnsNameResolver) {
         final Promise<OCSPResp> responsePromise = eventLoop.newPromise();
+        final AtomicReference<Channel> channelRef = new AtomicReference<Channel>();
 
         try {
             final Bootstrap bootstrap = new Bootstrap()
@@ -187,24 +211,52 @@ final class OcspClient {
                     .option(ChannelOption.TCP_NODELAY, true)
                     .channelFactory(ioTransport.socketChannel())
                     .attr(OcspServerCertificateValidator.OCSP_PIPELINE_ATTRIBUTE, Boolean.TRUE)
-                    .handler(new Initializer(responsePromise));
+                    .handler(new Initializer(responsePromise, 10 * 1000));
 
-            dnsNameResolver.resolve(host).addListener(new FutureListener<InetAddress>() {
+            final Future<InetAddress> resolveFuture = dnsNameResolver.resolve(host);
+
+            // Whatever completes the promise (response, failure or cancellation), release what is still in use.
+            responsePromise.addListener(new GenericFutureListener<Future<OCSPResp>>() {
+                @Override
+                public void operationComplete(Future<OCSPResp> future) {
+                    resolveFuture.cancel(false);
+                    Channel channel = channelRef.get();
+                    if (channel != null) {
+                        channel.close();
+                    }
+                }
+            });
+
+            resolveFuture.addListener(new FutureListener<InetAddress>() {
                 @Override
                 public void operationComplete(Future<InetAddress> future) throws Exception {
 
                     // If Future was successful then we have successfully resolved OCSP server address.
                     // If not, mark 'responsePromise' as failure.
                     if (future.isSuccess()) {
+                        if (responsePromise.isDone()) {
+                            // Nobody is interested in the result anymore, so don't even connect.
+                            ocspRequest.release();
+                            return;
+                        }
                         // Get the resolved InetAddress
                         InetAddress hostAddress = future.get();
                         final ChannelFuture channelFuture = bootstrap.connect(hostAddress, port);
+                        channelRef.set(channelFuture.channel());
+                        if (responsePromise.isDone()) {
+                            // Completed in the meantime, and the listener above might have missed the channel.
+                            channelFuture.channel().close();
+                        }
                         channelFuture.addListener(new ChannelFutureListener() {
                             @Override
                             public void operationComplete(ChannelFuture future) {
                                 // If Future was successful then connection to OCSP responder was successful.
                                 // We will send a OCSP request now
                                 if (future.isSuccess()) {
+                                    if (responsePromise.isDone()) {
+                                        ocspRequest.release();
+                                        return;
+                                    }
                                     FullHttpRequest request = new DefaultFullHttpRequest(HTTP_1_1, POST, path,
                                             ocspRequest);
                                     request.headers().add(HttpHeaderNames.HOST, host);
@@ -314,9 +366,11 @@ final class OcspClient {
     static final class Initializer extends ChannelInitializer<SocketChannel> {
 
         private final Promise<OCSPResp> responsePromise;
+        private final long timeoutMillis;
 
-        Initializer(Promise<OCSPResp> responsePromise) {
-            this.responsePromise = checkNotNull(responsePromise, "ResponsePromise");
+        Initializer(Promise<OCSPResp> responsePromise, long timeoutMillis) {
+            this.responsePromise = checkNotNull(responsePromise, "responsePromise");
+            this.timeoutMillis = ObjectUtil.checkPositive(timeoutMillis, "timeoutMillis");
         }
 
         @Override
@@ -324,7 +378,7 @@ final class OcspClient {
             ChannelPipeline pipeline = socketChannel.pipeline();
             pipeline.addLast(new HttpClientCodec());
             pipeline.addLast(new HttpObjectAggregator(OCSP_RESPONSE_MAX_SIZE));
-            pipeline.addLast(new OcspHttpHandler(responsePromise));
+            pipeline.addLast(new OcspHttpHandler(responsePromise, timeoutMillis));
         }
     }
 

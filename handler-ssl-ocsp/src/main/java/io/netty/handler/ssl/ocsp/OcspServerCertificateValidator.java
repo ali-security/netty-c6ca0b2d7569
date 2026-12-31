@@ -15,6 +15,7 @@
  */
 package io.netty.handler.ssl.ocsp;
 
+import io.netty.channel.ChannelConfig;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.handler.ssl.SslHandler;
@@ -22,6 +23,7 @@ import io.netty.handler.ssl.SslHandshakeCompletionEvent;
 import io.netty.resolver.dns.DnsNameResolver;
 import io.netty.resolver.dns.DnsNameResolverBuilder;
 import io.netty.util.AttributeKey;
+import io.netty.util.ReferenceCountUtil;
 import io.netty.util.concurrent.Future;
 import io.netty.util.concurrent.GenericFutureListener;
 import io.netty.util.concurrent.Promise;
@@ -32,9 +34,13 @@ import org.bouncycastle.cert.ocsp.SingleResp;
 
 import java.security.cert.Certificate;
 import java.security.cert.X509Certificate;
+import java.util.ArrayDeque;
 import java.util.Date;
+import java.util.Queue;
+import java.util.concurrent.TimeUnit;
 
 import static io.netty.util.internal.ObjectUtil.checkNotNull;
+import static io.netty.util.internal.ObjectUtil.checkPositive;
 
 /**
  * {@link OcspServerCertificateValidator} validates incoming server's certificate
@@ -48,10 +54,22 @@ public class OcspServerCertificateValidator extends ChannelInboundHandlerAdapter
     public static final AttributeKey<Boolean> OCSP_PIPELINE_ATTRIBUTE =
             AttributeKey.newInstance("io.netty.handler.ssl.ocsp.pipeline");
 
+    /**
+     * The default time in milliseconds after which an OCSP query is failed. This is the same as the default
+     * handshake timeout of the {@link SslHandler}.
+     */
+    private static final long DEFAULT_QUERY_TIMEOUT_MILLIS = 10000;
+
     private final boolean closeAndThrowIfNotValid;
     private final boolean validateNonce;
     private final IoTransport ioTransport;
     private final DnsNameResolver dnsNameResolver;
+    private final long queryTimeoutMillis;
+    private Queue<Object> pendingMessages;
+    private boolean ocspQueryInProgress;
+    private boolean autoReadBeforeQuery;
+    private boolean readCompletePending;
+    private boolean discardInbound;
 
     /**
      * Create a new {@link OcspServerCertificateValidator} instance without nonce validation
@@ -113,10 +131,33 @@ public class OcspServerCertificateValidator extends ChannelInboundHandlerAdapter
      */
     public OcspServerCertificateValidator(boolean closeAndThrowIfNotValid, boolean validateNonce,
                                           IoTransport ioTransport, DnsNameResolver dnsNameResolver) {
+        this(closeAndThrowIfNotValid, validateNonce, ioTransport, dnsNameResolver, DEFAULT_QUERY_TIMEOUT_MILLIS);
+    }
+
+    /**
+     * Create a new {@link OcspServerCertificateValidator} instance
+     *
+     * @param closeAndThrowIfNotValid If set to {@code true} then we will close the channel and throw an exception
+     *                                when certificate is not {@link OcspResponse.Status#VALID}.
+     *                                If set to {@code false} then we will simply pass the {@link OcspValidationEvent}
+     *                                to the next handler in pipeline and let it decide what to do.
+     * @param validateNonce           Set to {@code true} if we should force nonce validation on
+     *                                OCSP response else set to {@code false}
+     * @param ioTransport             {@link IoTransport} to use
+     * @param dnsNameResolver         {@link DnsNameResolver} implementation to use
+     * @param queryTimeoutMillis      the time in milliseconds after which the whole OCSP query (DNS resolution,
+     *                                connect, HTTP exchange and validation) is failed if it did not complete. This
+     *                                makes sure the connection is never held back forever. The failure is handled
+     *                                like any other failed query. Must be positive.
+     */
+    OcspServerCertificateValidator(boolean closeAndThrowIfNotValid, boolean validateNonce,
+                                   IoTransport ioTransport, DnsNameResolver dnsNameResolver,
+                                   long queryTimeoutMillis) {
         this.closeAndThrowIfNotValid = closeAndThrowIfNotValid;
         this.validateNonce = validateNonce;
         this.ioTransport = checkNotNull(ioTransport, "IoTransport");
         this.dnsNameResolver = checkNotNull(dnsNameResolver, "DnsNameResolver");
+        this.queryTimeoutMillis = checkPositive(queryTimeoutMillis, "queryTimeoutMillis");
     }
 
     protected static DnsNameResolver createDefaultResolver(final IoTransport ioTransport) {
@@ -128,9 +169,81 @@ public class OcspServerCertificateValidator extends ChannelInboundHandlerAdapter
     }
 
     @Override
-    public void userEventTriggered(final ChannelHandlerContext ctx, final Object evt) throws Exception {
-        ctx.fireUserEventTriggered(evt);
+    public void channelRead(ChannelHandlerContext ctx, Object msg) throws Exception {
+        if (discardInbound) {
+            // The peer's certificate was rejected, so nothing it sends may reach the next handlers.
+            ReferenceCountUtil.release(msg);
+            return;
+        }
+        // Buffer anything that arrives while the OCSP query is still in flight. Passing it on right away
+        // would let the peer's data be processed before we know whether its certificate is revoked.
+        if (ocspQueryInProgress) {
+            if (pendingMessages == null) {
+                pendingMessages = new ArrayDeque<Object>();
+            }
+            pendingMessages.add(msg);
+        } else {
+            ctx.fireChannelRead(msg);
+        }
+    }
 
+    @Override
+    public void channelReadComplete(ChannelHandlerContext ctx) throws Exception {
+        if (ocspQueryInProgress) {
+            // Nothing was forwarded, so there is nothing to complete yet. Remember that we still owe the
+            // next handler a channelReadComplete() once the validation is done.
+            readCompletePending = true;
+        } else {
+            ctx.fireChannelReadComplete();
+        }
+    }
+
+    @Override
+    public void channelInactive(ChannelHandlerContext ctx) throws Exception {
+        // The connection is gone, so buffered data will never be validated. Drop it instead of leaking it.
+        releasePendingMessages();
+        super.channelInactive(ctx);
+    }
+
+    @Override
+    public void handlerRemoved(ChannelHandlerContext ctx) throws Exception {
+        // We only remove ourselves once the OCSP validation is done, so whatever was buffered in the
+        // meantime can be forwarded now - unless the channel was closed because validation failed.
+        Queue<Object> messages = pendingMessages;
+        pendingMessages = null;
+        if (messages != null) {
+            boolean forward = ctx.channel().isOpen();
+            for (;;) {
+                Object msg = messages.poll();
+                if (msg == null) {
+                    break;
+                }
+                if (forward) {
+                    ctx.fireChannelRead(msg);
+                } else {
+                    ReferenceCountUtil.release(msg);
+                }
+            }
+        }
+        super.handlerRemoved(ctx);
+    }
+
+    private void releasePendingMessages() {
+        Queue<Object> messages = pendingMessages;
+        pendingMessages = null;
+        if (messages != null) {
+            for (;;) {
+                Object msg = messages.poll();
+                if (msg == null) {
+                    break;
+                }
+                ReferenceCountUtil.release(msg);
+            }
+        }
+    }
+
+    @Override
+    public void userEventTriggered(final ChannelHandlerContext ctx, final Object evt) throws Exception {
         if (evt instanceof SslHandshakeCompletionEvent) {
             SslHandshakeCompletionEvent sslHandshakeCompletionEvent = (SslHandshakeCompletionEvent) evt;
 
@@ -144,57 +257,118 @@ public class OcspServerCertificateValidator extends ChannelInboundHandlerAdapter
 
                 assert certificates.length >= 2 : "There must an end-entity certificate and issuer certificate";
 
-                Promise<BasicOCSPResp> ocspRespPromise = OcspClient.query((X509Certificate) certificates[0],
-                        (X509Certificate) certificates[1], validateNonce, ioTransport, dnsNameResolver);
+                ocspQueryInProgress = true;
+                // Let's stop reading until we are done with the processing of the OCSP query.
+                final ChannelConfig config = ctx.channel().config();
+                autoReadBeforeQuery = config.isAutoRead();
+                config.setAutoRead(false);
+                final Promise<BasicOCSPResp> ocspRespPromise = ctx.executor().newPromise();
+                // Fail the query if it does not complete in time, so the connection is never stuck forever.
+                final Future<?> timeoutFuture = ctx.executor().schedule(new Runnable() {
+                    @Override
+                    public void run() {
+                        ocspRespPromise.tryFailure(new OCSPException(
+                                "OCSP query did not complete within " + queryTimeoutMillis + "ms"));
+                    }
+                }, queryTimeoutMillis, TimeUnit.MILLISECONDS);
 
                 ocspRespPromise.addListener(new GenericFutureListener<Future<BasicOCSPResp>>() {
                     @Override
                     public void operationComplete(Future<BasicOCSPResp> future) throws Exception {
-                        // If Future is success then we have successfully received OCSP response
-                        // from OCSP responder. We will validate it now and process.
-                        if (future.isSuccess()) {
-                            SingleResp response = future.get().getResponses()[0];
+                        timeoutFuture.cancel(false);
+                        // Assume revoked as default.
+                        OcspResponse.Status status = OcspResponse.Status.REVOKED;
+                        try {
+                            // If Future is success then we have successfully received OCSP response
+                            // from OCSP responder. We will validate it now and process.
+                            if (future.isSuccess()) {
+                                SingleResp response = future.getNow().getResponses()[0];
 
-                            Date current = new Date();
-                            if (!(current.after(response.getThisUpdate()) &&
-                                    current.before(response.getNextUpdate()))) {
-                                ctx.fireExceptionCaught(new IllegalStateException("OCSP Response is out-of-date"));
-                            }
+                                Date current = new Date();
+                                if (!(current.after(response.getThisUpdate()) &&
+                                        current.before(response.getNextUpdate()))) {
+                                    ctx.fireExceptionCaught(new IllegalStateException("OCSP Response is out-of-date"));
+                                }
 
-                            OcspResponse.Status status;
-                            if (response.getCertStatus() == null) {
-                                // 'null' means certificate is valid
-                                status = OcspResponse.Status.VALID;
-                            } else if (response.getCertStatus() instanceof RevokedStatus) {
-                                status = OcspResponse.Status.REVOKED;
+                                if (response.getCertStatus() == null) {
+                                    // 'null' means certificate is valid
+                                    status = OcspResponse.Status.VALID;
+                                } else if (response.getCertStatus() instanceof RevokedStatus) {
+                                    status = OcspResponse.Status.REVOKED;
+                                } else {
+                                    status = OcspResponse.Status.UNKNOWN;
+                                }
+
+                                ctx.fireUserEventTriggered(new OcspValidationEvent(
+                                        new OcspResponse(status, response.getThisUpdate(), response.getNextUpdate())));
+
+                                // If Certificate is not VALID and 'closeAndThrowIfNotValid' is set
+                                // to 'true' then close the channel and throw an exception.
+                                if (status != OcspResponse.Status.VALID && closeAndThrowIfNotValid) {
+                                    // Certificate is not valid. Throw
+                                    ctx.fireExceptionCaught(new OCSPException(
+                                            "Certificate not valid. Status: " + status));
+                                    ctx.close();
+                                }
                             } else {
-                                status = OcspResponse.Status.UNKNOWN;
+                                ctx.fireExceptionCaught(future.cause());
+                                if (closeAndThrowIfNotValid) {
+                                    ctx.close();
+                                }
                             }
-
-                            ctx.fireUserEventTriggered(new OcspValidationEvent(
-                                    new OcspResponse(status, response.getThisUpdate(), response.getNextUpdate())));
-
-                            // If Certificate is not VALID and 'closeAndThrowIfNotValid' is set
-                            // to 'true' then close the channel and throw an exception.
+                        } finally {
+                            ocspQueryInProgress = false;
                             if (status != OcspResponse.Status.VALID && closeAndThrowIfNotValid) {
-                                ctx.channel().close();
-                                // Certificate is not valid. Throw
-                                ctx.fireExceptionCaught(new OCSPException(
-                                        "Certificate not valid. Status: " + status));
+                                // The peer can't be trusted, so drop all bytes on the floor and stay in the pipeline
+                                // until the channel is closed. This way neither the messages we buffered nor anything
+                                // that arrives later (for example data still buffered in the SslHandler) is handed to
+                                // the following handlers.
+                                discardInbound = true;
+                                releasePendingMessages();
+                                ctx.close();
+                                ctx.fireUserEventTriggered(evt);
+                            } else {
+                                ctx.fireUserEventTriggered(evt);
+                                // Lets remove ourselves from the pipeline because we are done processing validation.
+                                // This will also forward all the buffered messages to the next handler.
+                                if (!ctx.isRemoved()) {
+                                    ctx.pipeline().remove(OcspServerCertificateValidator.this);
+                                }
                             }
-                        } else {
-                            ctx.fireExceptionCaught(future.cause());
+                            if (readCompletePending) {
+                                readCompletePending = false;
+                                ctx.fireChannelReadComplete();
+                            }
+                            if (autoReadBeforeQuery) {
+                                config.setAutoRead(true);
+                                ctx.read();
+                            }
                         }
                     }
                 });
+
+                // Start the query only after the listener is in place, so the timeout is cancelled and the
+                // connection is not held back no matter how the query ends. This includes a failure to even start
+                // it, for example because the OCSP event loop is shut down.
+                try {
+                    OcspClient.query((X509Certificate) certificates[0], (X509Certificate) certificates[1],
+                            validateNonce, ioTransport, dnsNameResolver, ocspRespPromise);
+                } catch (Throwable cause) {
+                    // Fail closed.
+                    ocspRespPromise.tryFailure(cause);
+                }
+            } else {
+                ctx.fireUserEventTriggered(evt);
+                // Lets remove ourselves from the pipeline because we are done processing validation.
+                ctx.pipeline().remove(this);
             }
-            // Lets remove ourselves from the pipeline because we are done processing validation.
-            ctx.pipeline().remove(this);
+        } else {
+            ctx.fireUserEventTriggered(evt);
         }
     }
 
     @Override
     public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
-        ctx.channel().close();
+        ctx.close();
     }
 }
